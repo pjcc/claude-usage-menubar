@@ -73,7 +73,7 @@ Open the menu first. When something is wrong, it says why there.
 
 | You see | What to do |
 |---|---|
-| `token expired, run Claude Code in a terminal to refresh it` | Run `claude` in a terminal. The sign-in token lasts about 8 hours and only the Claude Code CLI renews it, not claude.ai in the browser or the desktop app. The figures come back within 90 seconds, with no restart needed |
+| `token expired, run Claude Code in a terminal to refresh it` | Run `claude` in a terminal. The sign-in token lasts about 8 hours. On Windows the tray renews it by itself, so seeing this there means renewal failed (the log says why). On macOS only the Claude Code CLI renews it, not claude.ai in the browser or the desktop app. The figures come back within 90 seconds, with no restart needed |
 | `token rejected, ...` | The same fix. If running `claude` does not clear it, sign in again with `/login` inside Claude Code |
 | `rate limited, retrying at ...` | Nothing. Claude Code checks the same limit, so the two sometimes collide. It recovers on its own, usually within 5 minutes |
 | Nothing in the menu bar (macOS) | The keychain prompt is probably hidden behind another window. Also check that the plugin folder is not a hidden folder like `~/.swiftbar` |
@@ -85,7 +85,7 @@ Every attempt is logged as one JSON line in `~/.config/swiftbar-claude-usage/log
 
 - **It uses an undocumented endpoint.** The figures come from the same internal API that Claude Code's `/usage` uses. If it changes, the display shows `--` and the reason in the menu, and your menu bar or taskbar keeps working
 - **It checks gently.** The display redraws every 10 seconds, but it asks the server at most once every 90 seconds, because the endpoint allows only a few calls before refusing for 5 minutes. Refresh now skips the wait
-- **Your token stays on your machine.** It is sent only to `api.anthropic.com`. On Windows, Claude Code stores the token as a plain file in `%USERPROFILE%\.claude\`. That is Claude Code's choice, and this app does not change it
+- **Your token stays on your machine.** It is sent only to `api.anthropic.com`, and on Windows the refresh token to `platform.claude.com` when the tray renews it, the same host Claude Code uses. On Windows, Claude Code stores the token as a plain file in `%USERPROFILE%\.claude\`. That is Claude Code's choice. The tray writes renewed tokens back to that same file and changes nothing else in it
 - **Uninstalling** means deleting the file and its settings folder. See the platform READMEs for the exact commands
 
 ## Further reading
