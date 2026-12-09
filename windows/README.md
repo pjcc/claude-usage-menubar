@@ -25,7 +25,10 @@ backoff and the cache shape are the same.
 - **Windows 10 1809 or later.** Built and tested on Windows 11
 - **Claude Code, signed in.** It reads the OAuth token Claude Code stores at
   `%USERPROFILE%\.claude\.credentials.json`. There is no separate API key to
-  configure, but it will not work if Claude Code has never been signed in here
+  configure, but it will not work if Claude Code has never been signed in here.
+  When that token expires the tray renews it itself and writes the new one back to
+  the same file, so it keeps working through a day spent only in Claude Desktop or
+  the browser
 - **Python 3.** No third-party packages, no `pip install`, nothing to compile.
   The tray icon, its bitmap and the menu go through `ctypes` and Win32 directly
 
@@ -250,8 +253,10 @@ once it passes 256KB.
 `next_in` is the field that matters: it is what the tray decided to do next, recorded
 beside the evidence it decided from. `sent: false` is the other one to look for: a tick
 that decided the token on disk was one the endpoint has already refused and said
-nothing at all. A run of those with `error: "token expired, ..."` is the tray waiting
-for you to run Claude Code in a terminal, not a fault - and `"token rejected, ..."` in
+nothing at all. A run of those with `error: "token expired, ..."` means renewal failed
+and the tray is waiting for you to run Claude Code in a terminal - the `event: renew`
+lines just before say why (`"code": "invalid_grant"` is a refresh token that is spent or
+revoked, so sign in again with `/login`) - and `"token rejected, ..."` in
 that position means the token was refused while the file still called it valid, which is
 worth a closer look. `asked` is the `Retry-After` header verbatim,
 which is the thing that was missing when a fifteen-minute lockout appeared with the

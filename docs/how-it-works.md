@@ -190,7 +190,46 @@ one for each time Refresh now was clicked.
 What it does not fix, and is worth being plain about: the token lives about eight hours
 and only the CLI rewrites it, so a tray watching usage you are running up in the browser
 still goes dark between CLI sessions. Reading the expiry makes that state legible and
-cheap. It does not make it shorter.
+cheap. It does not make it shorter. On Windows, the next section does.
+
+### Renewing the token ourselves (Windows)
+
+The blob holds a refresh token beside the access token, and the 5h and weekly figures
+are account-wide: a session started in Claude Desktop, the browser or a scheduled task
+counts the same as one started in a terminal. So the only thing keeping the tray dark
+between CLI runs was the eight-hour token, and the Windows build now renews it itself,
+the way Claude Code does:
+
+- **when.** Before each poll, if the blob says the token has lapsed or a 401 already
+  stands against it. Unlike the gate, this may trust the clock on its own: a wrong clock
+  here costs an early renewal, which still yields a good token, where in the gate it
+  would silence the tray
+- **how.** `POST https://platform.claude.com/v1/oauth/token` with Claude Code's client
+  id, the refresh grant and the scopes the login already holds - endpoint, client id and
+  body shape all read out of the Claude Code 2.1.337 Windows binary on 2026-12-09, not
+  remembered. It goes through the same redirect-refusing opener as the usage call,
+  since the body carries a refresh token
+- **it sends its own `User-Agent`.** The first live renewal, with urllib's default
+  `Python-urllib/3.x`, came back 403 with no OAuth error in the body; the same request
+  naming this program succeeded at once (2026-12-09). It names itself honestly rather
+  than impersonating Claude Code, and a refused renewal now logs the `server`,
+  `content-type` and any error message, so the next 403 says who refused it
+- **the write-back is compare-and-swap.** Refresh tokens rotate, so writing over a pair
+  Claude Code has just renewed would sign it out. The file is read again after the
+  grant arrives and written only if its refresh token is still the one spent, which is
+  what Claude Code's own store does. Every other field in the file is carried through
+  untouched. A running Claude Code watches the file and picks the new token up
+- **failure falls back to what was there before.** A refused refresh token (any 4xx) is
+  recorded against the access token it came with and left alone for 15 minutes, lifted
+  at once if the file changes, or by Refresh now. A transient failure is not recorded
+  and is tried again on the next poll. Either way the poll that follows runs exactly as
+  it always did, so the gate, the `token expired` message and recovery on the next CLI
+  run are all still there as the backstop
+- every renewal attempt is logged as an `event: renew` line with its outcome, and the
+  OAuth `error` code when refused, never a token or response body
+
+macOS still waits for the CLI. Its credential lives in the login keychain, and writing
+back there is a separate piece of work with its own prompts and failure modes.
 
 - **the same expression drives the countdown you see.** "retrying at 22:37:04" is not a
   stored moment that might disagree with the code; it is that code, asked again
@@ -213,6 +252,8 @@ cheap. It does not make it shorter.
 - redirects from the usage endpoint are refused outright, because urllib would carry
   the `Authorization` header to whatever host a `3xx` named
 - anything resembling a token is redacted from cached and displayed error text
+- on Windows the credential file is written only by renewal, only via compare-and-swap,
+  atomically, and with every field it does not own carried through unchanged
 - state files are written atomically, with the PID in the temp name, because a forced
   refresh and a scheduled poll can be in flight at once
 - no shell is ever invoked; `subprocess` is always given an argument list

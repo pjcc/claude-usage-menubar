@@ -160,6 +160,29 @@ AUTH_PROBE_SECONDS = 900
 AUTH_ERROR = "token rejected, run Claude Code in a terminal to refresh it"
 EXPIRED_ERROR = "token expired, run Claude Code in a terminal to refresh it"
 
+# Claude Code's own OAuth token endpoint and client, read out of the 2.1.337
+# Windows binary on 2026-12-09 rather than remembered: TOKEN_URL and CLIENT_ID
+# in its config object. The older console.anthropic.com host is no longer the
+# one it uses. Undocumented in the same way USAGE_URL is, and fails the same
+# way if it moves: renewal stops working and the expiry gate below takes over,
+# exactly as it did before renewal existed.
+TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+# How long a refresh token the token endpoint has refused is left alone before
+# we try it again. Not measured: a 4xx from that endpoint means the refresh
+# token is spent or revoked, and the recovery that matters -- Claude Code
+# signing in again and rewriting the file -- lifts this at once, since it is
+# keyed to the access token on disk. Same judgement, and the same number, as
+# AUTH_PROBE_SECONDS. Transient failures (no network, 5xx) are not recorded at
+# all and are simply tried again on the next poll.
+RENEW_RETRY_SECONDS = 900
+# Sent on the renewal request. urllib's default, "Python-urllib/3.x", is one
+# of the agents edge filters commonly refuse outright, and the first live
+# renewal on 2026-12-09 came back 403 with no OAuth error in the body -- the
+# shape of a refusal from in front of the server rather than from it. This
+# names the program honestly instead of impersonating Claude Code.
+USER_AGENT = "claude-usage-tray (+https://github.com/pjcc/claude-usage-menubar)"
+
 SEVERITY_RANK = {"normal": 0, "warning": 1, "critical": 2, "severe": 2}
 TOKEN_PATTERN = re.compile(r"sk-ant-[A-Za-z0-9_-]+")
 
@@ -957,6 +980,137 @@ def fetch(access_token):
     )
     with OPENER.open(request, timeout=TIMEOUT) as response:
         return json.load(response)
+
+
+# --------------------------------------------------------------------------
+# renewal
+#
+# The access token lives about eight hours and only the CLI used to rewrite
+# it, so a day spent in Claude Desktop or the browser left this tray dark
+# until a terminal session happened to run. The blob carries a refresh token
+# beside the access token, so this renews it the way Claude Code does and
+# writes the result back where Claude Code will read it.
+#
+# Windows only. The storage is the platform-specific part -- a plaintext file
+# here, the login keychain on macOS -- so none of this is in the duplicated
+# policy layer, and the macOS build still waits for the CLI.
+# --------------------------------------------------------------------------
+
+
+def read_credentials_blob():
+    """The whole file, not just the token, because a write-back must carry
+    every other field through untouched: Claude Code keeps more in it than
+    this program reads, and owns all of it."""
+    with open(CREDENTIALS_PATH, encoding="utf-8") as handle:
+        blob = json.load(handle)
+    if not isinstance(blob, dict) or not isinstance(blob.get("claudeAiOauth"), dict):
+        raise RuntimeError("credentials file has no claudeAiOauth entry")
+    return blob
+
+
+def request_renewal(refresh_token, scopes):
+    """POST the refresh grant, shaped as Claude Code sends it: JSON, its
+    client id, and the scopes the login already holds.
+
+    Through OPENER for the same reason as fetch(): this request carries a
+    refresh token in its body, and a redirect must not get to replay it.
+    """
+    body = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": CLIENT_ID,
+    }
+    if isinstance(scopes, list) and scopes and all(isinstance(x, str) for x in scopes):
+        body["scope"] = " ".join(scopes)
+    request = urllib.request.Request(
+        TOKEN_URL,
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+        method="POST",
+    )
+    with OPENER.open(request, timeout=TIMEOUT) as response:
+        grant = json.load(response)
+    if not isinstance(grant, dict):
+        raise RuntimeError("token endpoint returned something that is not an object")
+    access = grant.get("access_token")
+    lifetime = as_time(grant.get("expires_in"))
+    if not isinstance(access, str) or not access or lifetime <= 0:
+        raise RuntimeError("token endpoint response had no usable access token")
+    return grant
+
+
+def renew_credentials(spent_token):
+    """Swap the refresh token for a new pair and write it back.
+
+    Returns "renewed" when this wrote a new token, or "rotated" when someone
+    else -- Claude Code -- changed the file first and nothing was written.
+    Raises on any failure, leaving the file exactly as it was.
+
+    Refresh tokens rotate, so the write-back is the dangerous half: write
+    over a pair Claude Code has just renewed and its login is gone. So it is
+    compare-and-swap, as Claude Code's own store does it -- the file is read
+    again after the grant arrives, and written only if the refresh token in
+    it is still the one that was spent. The window left between that read
+    and os.replace is milliseconds, against a token that is renewed a few
+    times a day.
+    """
+    blob = read_credentials_blob()
+    oauth = blob["claudeAiOauth"]
+    if oauth.get("accessToken") != spent_token:
+        return "rotated"
+    refresh = oauth.get("refreshToken")
+    if not isinstance(refresh, str) or not refresh:
+        raise RuntimeError("no refresh token in credentials")
+    grant = request_renewal(refresh, oauth.get("scopes"))
+    received = time.time()
+
+    blob = read_credentials_blob()
+    oauth = blob["claudeAiOauth"]
+    if oauth.get("refreshToken") != refresh:
+        return "rotated"
+    oauth["accessToken"] = grant["access_token"]
+    rotated = grant.get("refresh_token")
+    oauth["refreshToken"] = rotated if isinstance(rotated, str) and rotated else refresh
+    # Epoch milliseconds, which is what token_expired() reads and what Claude
+    # Code writes. Stamped from when the grant arrived, not when we asked.
+    oauth["expiresAt"] = int((received + as_time(grant.get("expires_in"))) * 1000)
+    refresh_lifetime = as_time(grant.get("refresh_token_expires_in"))
+    if refresh_lifetime > 0:
+        oauth["refreshTokenExpiresAt"] = int((received + refresh_lifetime) * 1000)
+    scope = grant.get("scope")
+    if isinstance(scope, str) and scope.strip():
+        oauth["scopes"] = scope.split()
+    write_atomic(CREDENTIALS_PATH, json.dumps(blob))
+    return "renewed"
+
+
+def renewal_error_code(err):
+    """What a refused grant said about itself, for the log, and never the
+    body wholesale, which is not ours to keep.
+
+    Two shapes are worth reading: OAuth's flat `{"error": "invalid_grant"}`,
+    and Anthropic's API envelope, `{"error": {"type": ..., "message": ...}}`,
+    whose message says which rule refused us. Anything else -- an HTML page
+    from a filter in front of the server -- comes back as "not json", which
+    is itself the useful fact. The headers beside it are logged by the
+    caller, since they name whoever answered.
+    """
+    try:
+        detail = json.loads(err.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001 - diagnostic only
+        return "not json"
+    if not isinstance(detail, dict):
+        return "not json"
+    error = detail.get("error")
+    if isinstance(error, dict):
+        kind = sanitize(error.get("type"), limit=40)
+        message = sanitize(redact(error.get("message") or ""), limit=120)
+        return f"{kind}: {message}" if message else kind
+    return sanitize(error, limit=40)
 
 
 def meta_for(kind):
@@ -1824,6 +1978,62 @@ class Tray:
         with self.lock:
             return self.fetching
 
+    def renew_if_due(self, now, forced=False):
+        """Renew the token on disk if it needs it, before attempt() reads it.
+
+        Due when the blob says the token has lapsed, or when a 401 already
+        stands against it -- the two situations the gate in attempt() exists
+        for. Unlike that gate, this one may trust the clock on its own: a
+        wrong clock here costs an early renewal, which still yields a good
+        token, where there it would have silenced the tray.
+
+        Returns cache fields, and never raises. Whatever happens, attempt()
+        then runs exactly as it always has against whatever is on disk, so a
+        renewal that fails leaves the old behaviour -- the gate, the message,
+        recovery on the next CLI run -- as the fallback, unchanged.
+        """
+        try:
+            token, _, expires_at = credentials()
+        except RuntimeError:
+            return {}
+        fingerprint = token_fingerprint(token)
+        with self.lock:
+            refused = token_refused_before(self.cache, fingerprint)
+            failed_for = self.cache.get("renew_failed_for")
+            failed_at = as_time(self.cache.get("renew_failed_at"))
+        if not (token_expired(expires_at, now) or refused):
+            return {}
+        # A failure stamped in the future is a clock that moved, not a reason
+        # to hold off forever: read it as no failure at all.
+        if failed_at > now:
+            failed_at = 0
+        if not forced and failed_for == fingerprint and now - failed_at < RENEW_RETRY_SECONDS:
+            return {}
+        try:
+            outcome = renew_credentials(token)
+        except urllib.error.HTTPError as err:
+            headers = getattr(err, "headers", None) or {}
+            log_event({"event": "renew", "forced": forced, "ok": False,
+                       "error": f"HTTP {err.code}", "code": renewal_error_code(err),
+                       # Who answered: an edge filter names itself here, and
+                       # tells "refused by the token server" from "never
+                       # reached it" without needing the body.
+                       "server": sanitize(headers.get("server"), limit=40),
+                       "type": sanitize(headers.get("content-type"), limit=60),
+                       "mitigated": sanitize(headers.get("cf-mitigated"), limit=40)})
+            if 400 <= err.code < 500:
+                # The refresh token is spent or revoked. Recorded against the
+                # access token it came with, so Claude Code rewriting the file
+                # lifts it without a wait.
+                return {"renew_failed_for": fingerprint, "renew_failed_at": now}
+            return {}
+        except Exception as err:  # noqa: BLE001 - never let the tray icon break
+            log_event({"event": "renew", "forced": forced, "ok": False,
+                       "error": redact(err) or err.__class__.__name__})
+            return {}
+        log_event({"event": "renew", "forced": forced, "ok": True, "outcome": outcome})
+        return {"renew_failed_for": None, "renew_failed_at": 0}
+
     def fetch_now(self, forced=False):
         """Run one attempt on the worker thread and record what it did.
 
@@ -1837,7 +2047,8 @@ class Tray:
         now = time.time()
         update = {}
         try:
-            update = self.attempt(now, forced)
+            renewal = self.renew_if_due(now, forced)
+            update = {**renewal, **self.attempt(now, forced)}
         except Exception as err:  # noqa: BLE001 - a handler itself failed
             update = {
                 "error": redact(err) or err.__class__.__name__,

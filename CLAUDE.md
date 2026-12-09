@@ -132,6 +132,16 @@ that:
   tab for 40 hours, because only the CLI writes this file. Note the forced path needed no
   new code on either build: the rule keys off the recorded 401, so Windows passing
   `forced` and macOS clearing the evidence both already release it
+- **Windows renews the token itself; macOS does not (yet).** `Tray.renew_if_due` runs
+  before `attempt()` in `fetch_now`: when the blob says expired or a 401 stands against
+  the token, it POSTs the refresh grant to `TOKEN_URL` with Claude Code's `CLIENT_ID`
+  (both read from the Claude Code binary, not remembered) and writes the new pair back
+  with compare-and-swap on `refreshToken`, as Claude Code's own store does. It never
+  raises and never touches `attempt()`, so a failed renewal leaves the gate above as the
+  fallback, unchanged. A 4xx is recorded as `renew_failed_for`/`renew_failed_at` and
+  held for `RENEW_RETRY_SECONDS` unless forced or the file changes. This is
+  platform-specific storage, so it is deliberately outside the duplicated layer; porting
+  it to macOS means writing back to the keychain item
 
 ### Never show a figure that cannot be stood behind
 
